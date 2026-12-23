@@ -1,0 +1,7 @@
+//! Seedhound: torrent search and download that only talks through a VPN.
+
+pub mod config;
+pub mod engine;
+pub mod net;
+pub mod release;
+pub mod search;

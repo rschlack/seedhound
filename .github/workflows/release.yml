@@ -1,0 +1,31 @@
+# Push a tag such as v0.1.0 to build the installer and publish a GitHub release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: choco install innosetup -y --no-progress
+      - name: Package
+        run: |
+          $version = "${env:GITHUB_REF_NAME}".TrimStart("v")
+          $exe = "$PWD\target\release\seedhound.exe"
+          & "$((Get-ChildItem 'C:\Program Files*\Inno Setup*\ISCC.exe')[0])" "/DAppVersion=$version" "/DExe=$exe" installer\seedhound.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item $exe "dist\Seedhound-$version-portable.exe"
+          Get-ChildItem dist\*.exe | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Set-Content dist\SHA256SUMS.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist\*).FullName --generate-notes
