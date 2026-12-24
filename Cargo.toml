@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard"] }
 futures = "0.3"
 librqbit = "9.1"
 librqbit-dualstack-sockets = "0.7"
