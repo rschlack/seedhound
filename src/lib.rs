@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod media;
 pub mod net;
 pub mod release;
 pub mod search;

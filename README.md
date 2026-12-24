@@ -1,7 +1,7 @@
 # Seedhound
 
-Torrent search and download for Windows. It finds well-shared torrents that fit your size and
-resolution limits, gets whole TV seasons, and reaches the internet only through your VPN.
+Torrent search and download for Windows. It finds well-shared films, TV, ebooks, audiobooks and
+music that fit your limits, gets whole TV seasons, and reaches the internet only through your VPN.
 
 ![Season search with demo data](assets/screenshot.png)
 
@@ -16,14 +16,20 @@ Windows may warn that the publisher is unknown, because the program is not code-
 ## Use
 
 1. Connect your VPN. The top right corner turns green and names the adapter in use.
-2. Choose **Movie**, **TV season** or **Anything**, and set the largest size, the resolutions
-   and the fewest seeders you accept.
+2. Choose **Movie**, **TV season**, **Ebook**, **Audiobook**, **Music** or **Anything**, and set
+   the largest size, the resolutions or file formats, and the fewest seeders you accept.
 3. Press **Download best match** or **Download season**.
 
 For a season, Seedhound looks for one torrent with every episode. If none fits, it builds the
 season from single episodes and keeps the total under your limit. It compares the result with
 the list of aired episodes and tells you what is missing. For films and TV it downloads only
 video and subtitle files, so a program disguised as a film is never saved as one.
+
+For books and music, type the title, the author or artist, or both. **Download best match** appears
+when a result is exactly that title. Seedhound downloads only book files, or audio files with their
+covers, and takes one copy when a track comes in several formats. If you choose formats, results
+that do not name one of them are hidden. Books and music often have few seeders, so lower that
+limit if you see nothing.
 
 ### Search sources
 
@@ -74,7 +80,27 @@ To publish a release, push a tag such as `v0.1.0`. GitHub Actions builds the ins
 
 ## Legal
 
-Seedhound is a general-purpose tool. Download and share only what you have the right to.
+**Seedhound is not for copyright infringement.** It is a general-purpose tool for content you have
+the right to download and share, such as public-domain works, freely licensed media and Linux
+images. Torrents also upload what you download to other people, and you alone are responsible for
+what you download and share. The VPN protection is there for privacy and does not make
+infringement legal.
+
+Seedhound shows a short version of this notice and the disclaimer the first time it starts, and
+continues only if you agree.
+
+### Disclaimer
+
+- **No warranty.** Seedhound is provided "as is", without warranty of any kind. To the extent the
+  law allows, its authors and contributors are not liable for any claim, damage, data loss or legal
+  consequence that comes from using it. See [LICENSE](LICENSE).
+- **No guarantee of anonymity.** The VPN protection lowers the risk of exposing your address, but no
+  software can rule it out. Your VPN provider and your settings matter too.
+- **No control over content.** Seedhound hosts no files. Search results come from third parties,
+  and their legality, safety and accuracy are not checked. Scan what you download.
+- **Not affiliated.** Seedhound is not connected to or endorsed by the Internet Archive, Prowlarr,
+  Jackett, TVmaze or any VPN provider.
+- **Not legal advice.** Laws differ between countries. Knowing and following yours is up to you.
 
 MIT licensed. The torrent engine is [rqbit](https://github.com/ikatson/rqbit) by Igor Katson
 (Apache-2.0), with the changes listed in [vendor/README.md](vendor/README.md).

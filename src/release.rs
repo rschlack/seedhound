@@ -9,6 +9,8 @@ use std::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::media::{self, Format};
+
 pub const GB: f64 = 1_000_000_000.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +39,9 @@ pub enum Kind {
     Movie,
     Series,
     Anything,
+    Ebook,
+    Audiobook,
+    Music,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +53,7 @@ pub enum Tag {
     CompleteSeries,
 }
 
-fn re(s: &str) -> Regex {
+pub(crate) fn re(s: &str) -> Regex {
     Regex::new(&format!("(?i){s}")).expect("valid regex")
 }
 
@@ -61,7 +66,7 @@ static SEASON: LazyLock<Regex> = LazyLock::new(|| re(r"\bS(?:eason[ ._]?)?(\d{1,
 static COMPLETE: LazyLock<Regex> = LazyLock::new(|| re(r"\bcomplete[ ._](?:tv[ ._])?series\b"));
 static RES: LazyLock<Regex> =
     LazyLock::new(|| re(r"\b(?:(2160|1440|1080|720|576|540|480)[pi]|(4k|uhd)|(dvdrip|dvd)|(full[ ._]?hd|fhd))\b"));
-static YEAR: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:19\d\d|20[0-3]\d)\b"));
+pub(crate) static YEAR: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:19\d\d|20[0-3]\d)\b"));
 
 /// `None` when the name does not say. Values are 480, 720, 1080 or 2160.
 pub fn resolution(title: &str) -> Option<u32> {
@@ -112,7 +117,7 @@ pub fn tag(title: &str) -> Option<Tag> {
     find_tag(&title.replace('_', " ")).map(|t| t.1)
 }
 
-fn words(s: &str) -> Vec<String> {
+pub(crate) fn words(s: &str) -> Vec<String> {
     s.to_lowercase()
         .replace(['\'', '’'], "")
         .replace('&', " and ")
@@ -176,6 +181,8 @@ pub struct Filter {
     pub max_gb: Option<f64>,
     /// Empty means any.
     pub resolutions: BTreeSet<u32>,
+    /// For books and audio, instead of a resolution. Empty means any.
+    pub formats: BTreeSet<Format>,
     pub min_seeders: u32,
 }
 
@@ -183,8 +190,10 @@ pub struct Filter {
 pub enum Reject {
     Title,
     Season,
+    Media,
     Seeders,
     Resolution,
+    Format,
     Size,
 }
 
@@ -193,8 +202,10 @@ impl Reject {
         match self {
             Self::Title => "different title",
             Self::Season => "other season",
+            Self::Media => "another kind of media",
             Self::Seeders => "too few seeders",
             Self::Resolution => "wrong resolution",
+            Self::Format => "other or unknown format",
             Self::Size => "too large",
         }
     }
@@ -206,8 +217,11 @@ impl Filter {
     }
 
     pub fn check(&self, r: &Release) -> Result<(), Reject> {
-        if title_match(&self.title, &r.title) == TitleMatch::No {
+        if self.title_match(&r.title) == TitleMatch::No {
             return Err(Reject::Title);
+        }
+        if media::is_other_kind(self.kind, &r.title) {
+            return Err(Reject::Media);
         }
         let tag = tag(&r.title);
         let mut size = r.size;
@@ -227,7 +241,11 @@ impl Filter {
         if self.min_seeders > 0 && r.seeders.unwrap_or(0) < self.min_seeders {
             return Err(Reject::Seeders);
         }
-        if !self.resolutions.is_empty() && !resolution(&r.title).is_some_and(|x| self.resolutions.contains(&x)) {
+        if media::is_media(self.kind) {
+            if !self.formats.is_empty() && self.formats.is_disjoint(&media::formats(&r.title)) {
+                return Err(Reject::Format);
+            }
+        } else if !self.resolutions.is_empty() && !resolution(&r.title).is_some_and(|x| self.resolutions.contains(&x)) {
             return Err(Reject::Resolution);
         }
         // An unknown size cannot be shown to fit, so it is rejected when a limit is set.
@@ -256,7 +274,14 @@ impl Filter {
     }
 
     fn exact(&self, r: &Release) -> bool {
-        title_match(&self.title, &r.title) == TitleMatch::Exact
+        self.title_match(&r.title) == TitleMatch::Exact
+    }
+
+    fn title_match(&self, title: &str) -> TitleMatch {
+        match media::is_media(self.kind) {
+            true => media::media_match(&self.title, title),
+            false => title_match(&self.title, title),
+        }
     }
 
     /// `passing` must come from [`Filter::apply`]. `expected` is every aired episode, or
@@ -337,7 +362,15 @@ pub struct SeasonPlan {
 pub enum Select {
     All,
     Movie,
-    Season { season: u32, expected: BTreeSet<u32> },
+    Season {
+        season: u32,
+        expected: BTreeSet<u32>,
+    },
+    /// Books or audio. No formats means any.
+    Media {
+        kind: Kind,
+        formats: BTreeSet<Format>,
+    },
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -355,8 +388,8 @@ const SUBTITLE: &[&str] = &["srt", "sub", "idx", "ass", "ssa", "vtt", "sup"];
 static LEADING_EP: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|\bE|\bEp(?:isode)?[ ._]?)(\d{1,3})\b"));
 static SAMPLE: LazyLock<Regex> = LazyLock::new(|| re(r"\bsample\b"));
 
-/// `files` are (path with '/' separators, length). Videos and subtitles only, so programs
-/// hidden in a fake movie are never downloaded.
+/// `files` are (path with '/' separators, length). Except for `Select::All`, only files of
+/// the wanted kind are chosen, so programs hidden in a fake movie are never downloaded.
 pub fn select_files(files: &[(String, u64)], select: &Select) -> Result<Selection, String> {
     let is = |path: &str, list: &[&str]| {
         path.rsplit_once('.').is_some_and(|(_, e)| list.contains(&e.to_lowercase().as_str()))
@@ -365,6 +398,7 @@ pub fn select_files(files: &[(String, u64)], select: &Select) -> Result<Selectio
     let mut found = BTreeSet::new();
     let (mut videos, mut unnamed) = (0, 0);
     match select {
+        Select::Media { kind, formats } => return media::select_media(files, *kind, formats),
         Select::All => out.files = (0..files.len()).collect(),
         Select::Movie => {
             // The Internet Archive stores the same film in several formats: keep the largest.
@@ -453,7 +487,15 @@ mod tests {
     }
 
     fn filter(kind: Kind, title: &str) -> Filter {
-        Filter { kind, title: title.into(), season: 2, max_gb: None, resolutions: BTreeSet::new(), min_seeders: 0 }
+        Filter {
+            kind,
+            title: title.into(),
+            season: 2,
+            max_gb: None,
+            resolutions: BTreeSet::new(),
+            formats: BTreeSet::new(),
+            min_seeders: 0,
+        }
     }
 
     #[test]
@@ -535,6 +577,23 @@ mod tests {
         assert_eq!(hidden[&Reject::Size], 2);
         assert_eq!(hidden[&Reject::Seeders], 2);
         assert_eq!(hidden[&Reject::Resolution], 1);
+    }
+
+    #[test]
+    fn filters_books_by_format_not_resolution() {
+        let mut f = filter(Kind::Ebook, "Dune");
+        f.resolutions = [1080].into();
+        f.formats = [Format::Epub].into();
+        let (ok, hidden) = f.apply(&[
+            rel("Frank Herbert - Dune Messiah [EPUB]", 0.1, 900),
+            rel("Frank Herbert - Dune [EPUB]", 0.1, 60),
+            rel("Frank Herbert - Dune [PDF]", 0.1, 60),
+            rel("Frank Herbert - Dune", 0.1, 60),
+            rel("Frank Herbert - Dune Audiobook MP3", 0.1, 60),
+        ]);
+        assert_eq!(ok.len(), 2);
+        assert_eq!((hidden[&Reject::Format], hidden[&Reject::Media]), (2, 1));
+        assert_eq!(f.best(&ok).unwrap().title, "Frank Herbert - Dune [EPUB]");
     }
 
     #[test]

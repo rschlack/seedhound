@@ -26,6 +26,7 @@ async fn live_search() {
         season: 1,
         max_gb: Some(10.0),
         resolutions: BTreeSet::new(),
+        formats: BTreeSet::new(),
         min_seeders: 1,
     };
     let o = search::search(&http, &Config::default(), &f).await;
@@ -42,6 +43,19 @@ async fn live_search() {
     let o = search::search(&http, &Config::default(), &f).await;
     println!("season 1 aired: {:?}", o.expected);
     assert_eq!(o.expected.len(), 36);
+
+    f.min_seeders = 0;
+    for (kind, title) in [
+        (Kind::Ebook, "Pride and Prejudice Jane Austen"),
+        (Kind::Audiobook, "Pride and Prejudice Jane Austen"),
+        (Kind::Music, "Grateful Dead"),
+    ] {
+        (f.kind, f.title) = (kind, title.into());
+        let o = search::search(&http, &Config::default(), &f).await;
+        let (ok, hidden) = f.apply(&o.releases);
+        println!("{kind:?}: {} pass, hidden {hidden:?}, errors {:?}, first {:?}", ok.len(), o.errors, ok.first());
+        assert!(o.errors.is_empty() && !ok.is_empty());
+    }
 }
 
 /// Downloads part of the official Debian image over the connected VPN and asks Windows

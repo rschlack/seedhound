@@ -60,6 +60,7 @@ impl Job {
         let select = match f.kind {
             Kind::Movie => Select::Movie,
             Kind::Anything => Select::All,
+            Kind::Ebook | Kind::Audiobook | Kind::Music => Select::Media { kind: f.kind, formats: f.formats.clone() },
             Kind::Series => Select::Season { season: f.season, expected: BTreeSet::new() },
         };
         Self { release, select, max_bytes: f.max_bytes(), fill: vec![], error: None }

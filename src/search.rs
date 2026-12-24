@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::{
     config::{Config, Source, SourceKind},
+    media,
     net::{Http, is_local},
     release::{Filter, Kind, Link, Release, Tag, tag},
 };
@@ -116,6 +117,9 @@ pub async fn query(http: &Http, s: &Source, q: &str, kind: Kind) -> Result<Vec<R
         Kind::Movie => "2000",
         Kind::Series => "5000",
         Kind::Anything => "",
+        Kind::Ebook => "7000",
+        Kind::Audiobook => "3030",
+        Kind::Music => "3000",
     };
     let mut headers = HeaderMap::new();
     if s.kind == SourceKind::Prowlarr {
@@ -235,16 +239,30 @@ async fn internet_archive(http: &Http, f: &Filter) -> Result<Vec<Release>> {
     }
     let media = match f.kind {
         Kind::Anything => "(movies OR audio OR software OR texts)",
-        _ => "movies",
+        Kind::Movie | Kind::Series => "movies",
+        // Books that can only be borrowed are encrypted, so they are left out.
+        Kind::Ebook => "texts AND NOT access-restricted-item:true",
+        Kind::Audiobook => "audio AND collection:(librivoxaudio OR audio_bookspoetry)",
+        Kind::Music => "(audio OR etree) AND NOT collection:(librivoxaudio OR audio_bookspoetry)",
     };
     // Lowercase words cannot be read as search operators such as AND or NOT.
-    let q = format!("title:({}) AND mediatype:{media} AND btih:*", words.join(" AND "));
+    let name = if media::is_media(f.kind) {
+        // The author or artist is a separate field there.
+        let each = words.iter().filter(|w| *w != "by").map(|w| format!("(title:({w}) OR creator:({w}))"));
+        each.collect::<Vec<_>>().join(" AND ")
+    } else {
+        format!("title:({})", words.join(" AND "))
+    };
+    if name.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = format!("{name} AND mediatype:{media} AND btih:*");
     let url = format!(
         "https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=btih\
-         &fl%5B%5D=item_size&sort%5B%5D=downloads+desc&rows=50&output=json",
+         &fl%5B%5D=creator&fl%5B%5D=format&fl%5B%5D=item_size&sort%5B%5D=downloads+desc&rows=50&output=json",
         enc(&q)
     );
-    let mut releases = parse_archive(&http.body(&url, HeaderMap::new(), false).await?)?;
+    let mut releases = parse_archive(&http.body(&url, HeaderMap::new(), false).await?, f.kind)?;
     let hashes: Vec<String> = releases.iter().filter_map(|r| r.info_hash.clone()).collect();
     let counts = scrape(http, "http://bt1.archive.org:6969/scrape", &hashes).await;
     for r in &mut releases {
@@ -253,7 +271,45 @@ async fn internet_archive(http: &Http, f: &Filter) -> Result<Vec<Release>> {
     Ok(releases)
 }
 
-fn parse_archive(body: &[u8]) -> Result<Vec<Release>> {
+/// "Austen, Jane, 1775-1817" becomes "Jane Austen".
+fn plain_creator(s: &str) -> String {
+    let parts: Vec<&str> =
+        s.split(',').map(str::trim).filter(|p| !p.is_empty() && !p.starts_with(|c: char| c.is_ascii_digit())).collect();
+    match parts[..] {
+        [last, first] => format!("{first} {last}"),
+        _ => parts.join(" "),
+    }
+}
+
+/// Names an item like other sources do: "Creator - Title [EPUB PDF]".
+fn archive_name(title: &str, creator: Option<&str>, formats: &serde_json::Value) -> String {
+    let mut found = BTreeSet::new();
+    for f in formats.as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
+        let f = f.to_lowercase();
+        found.extend(match f.as_str() {
+            _ if f.contains("encrypted") => None,
+            "audiobook" => Some("M4B"),
+            "shorten" | "wave" | "aiff" => Some("Lossless"),
+            _ if f.contains("flac") => Some("Lossless"),
+            _ if f.contains("mp3") => Some("MP3"),
+            _ if f.contains("epub") => Some("EPUB"),
+            _ if f.contains("pdf") => Some("PDF"),
+            _ if f.contains("mobi") || f.contains("kindle") => Some("MOBI"),
+            _ if f.starts_with("comic book") => Some("CBZ"),
+            _ => None,
+        });
+    }
+    let mut name = match creator.map(plain_creator).filter(|c| !c.is_empty()) {
+        Some(c) => format!("{c} - {title}"),
+        None => title.to_owned(),
+    };
+    if !found.is_empty() {
+        name += &format!(" [{}]", found.into_iter().collect::<Vec<_>>().join(" "));
+    }
+    name
+}
+
+fn parse_archive(body: &[u8], kind: Kind) -> Result<Vec<Release>> {
     let v: serde_json::Value = serde_json::from_slice(body).context("unexpected reply")?;
     let docs = v["response"]["docs"].as_array().context("unexpected reply")?;
     Ok(docs
@@ -271,6 +327,7 @@ fn parse_archive(body: &[u8]) -> Result<Vec<Release>> {
             }
             // The quality is often only in the identifier.
             let title = match (crate::release::resolution(title), crate::release::resolution(id)) {
+                _ if media::is_media(kind) => archive_name(title, get("creator"), &d["format"]),
                 (None, Some(r)) => format!("{title} {r}p"),
                 _ => title.to_owned(),
             };
@@ -398,6 +455,21 @@ mod tests {
                      {"title":"nzb","size":9,"downloadUrl":"http://localhost/y","protocol":"usenet"}]"#;
         let r = parse_prowlarr(j, true).unwrap();
         assert_eq!((r.len(), r[0].seeders), (1, Some(3)));
+    }
+
+    #[test]
+    fn names_archive_books_like_other_sources() {
+        let j = format!(
+            r#"{{"response":{{"docs":[{{"identifier":"x","title":"Pride and prejudice","btih":"{}","item_size":5,
+            "creator":["Austen, Jane, 1775-1817","Thomson, Hugh"],"format":["EPUB","Text PDF","ACS Encrypted EPUB","JPEG"]}},
+            {{"identifier":"y","title":"Pride and Prejudice","btih":"{0}","creator":"Jane Austen",
+            "format":["Audiobook","64Kbps MP3"]}}]}}}}"#,
+            "a".repeat(40)
+        );
+        let r = parse_archive(j.as_bytes(), Kind::Ebook).unwrap();
+        assert_eq!(r[0].title, "Jane Austen - Pride and prejudice [EPUB PDF]");
+        assert_eq!(r[1].title, "Jane Austen - Pride and Prejudice [M4B MP3]");
+        assert_eq!(parse_archive(j.as_bytes(), Kind::Movie).unwrap()[0].title, "Pride and prejudice");
     }
 
     #[test]

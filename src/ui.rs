@@ -4,6 +4,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Ri
 use seedhound::{
     config::{self, Config, Source, SourceKind},
     engine::{Cmd, Engine, Job, Row, View, VpnState},
+    media,
     release::{Filter, GB, Kind, Reject, Release, SeasonPlan, resolution},
     search::{self, Outcome},
 };
@@ -94,6 +95,7 @@ impl App {
             season: self.season,
             max_gb: self.cfg.limit_size.then_some(self.cfg.max_gb),
             resolutions: self.cfg.resolutions.iter().copied().collect(),
+            formats: self.cfg.formats_for(self.cfg.kind),
             min_seeders: self.cfg.min_seeders,
         }
     }
@@ -129,12 +131,18 @@ impl App {
             self.ip_result = Some(r);
             self.ip_check = None;
         }
-        // Size, resolution and seeder changes apply to the results already on screen.
+        // Size, resolution, format and seeder changes apply to the results already on screen.
         let now = self.filter();
         if let Some(r) = &mut self.results {
             let old = &r.filter;
-            if old.max_gb != now.max_gb || old.resolutions != now.resolutions || old.min_seeders != now.min_seeders {
-                let filter = Filter { kind: old.kind, title: old.title.clone(), season: old.season, ..now };
+            // The kind selected now may differ from the kind that was searched for.
+            let formats = self.cfg.formats_for(old.kind);
+            if old.max_gb != now.max_gb
+                || old.resolutions != now.resolutions
+                || old.formats != formats
+                || old.min_seeders != now.min_seeders
+            {
+                let filter = Filter { kind: old.kind, title: old.title.clone(), season: old.season, formats, ..now };
                 *r = Results::new(filter, std::mem::take(&mut r.outcome));
             }
         }
@@ -164,7 +172,14 @@ impl App {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                for (k, name) in [(Kind::Movie, "Movie"), (Kind::Series, "TV season"), (Kind::Anything, "Anything")] {
+                for (k, name) in [
+                    (Kind::Movie, "Movie"),
+                    (Kind::Series, "TV season"),
+                    (Kind::Ebook, "Ebook"),
+                    (Kind::Audiobook, "Audiobook"),
+                    (Kind::Music, "Music"),
+                    (Kind::Anything, "Anything"),
+                ] {
                     ui.selectable_value(&mut self.cfg.kind, k, name);
                 }
             });
@@ -175,6 +190,8 @@ impl App {
                 let hint = match self.cfg.kind {
                     Kind::Movie => "Movie title, with the year if you know it",
                     Kind::Series => "Show title",
+                    Kind::Ebook | Kind::Audiobook => "Book title, with the author if you know it",
+                    Kind::Music => "Artist and album",
                     Kind::Anything => "What are you looking for?",
                 };
                 let edit = egui::TextEdit::singleline(&mut self.title)
@@ -200,17 +217,21 @@ impl App {
                     egui::DragValue::new(&mut self.cfg.max_gb).range(0.1..=2000.0).speed(0.1).suffix(" GB"),
                 );
                 ui.separator();
-                ui.label("Resolution");
-                for (r, name) in [(480, "480p"), (720, "720p"), (1080, "1080p"), (2160, "4K")] {
-                    let mut on = self.cfg.resolutions.contains(&r);
-                    if ui.toggle_value(&mut on, name).changed() {
-                        self.cfg.resolutions.retain(|x| *x != r);
-                        if on {
-                            self.cfg.resolutions.push(r);
-                        }
+                let any = if media::is_media(self.cfg.kind) {
+                    ui.label("Format");
+                    let kind = self.cfg.kind;
+                    for f in media::choices(kind) {
+                        toggle(ui, &mut self.cfg.formats, (kind, *f), f.label());
                     }
-                }
-                if self.cfg.resolutions.is_empty() {
+                    self.cfg.formats_for(kind).is_empty()
+                } else {
+                    ui.label("Resolution");
+                    for (r, name) in [(480, "480p"), (720, "720p"), (1080, "1080p"), (2160, "4K")] {
+                        toggle(ui, &mut self.cfg.resolutions, r, name);
+                    }
+                    self.cfg.resolutions.is_empty()
+                };
+                if any {
                     ui.label(RichText::new("any").color(MUTED));
                 }
                 ui.separator();
@@ -253,7 +274,8 @@ impl App {
                 }
             });
             if res.passing.is_empty() && !res.hidden.is_empty() {
-                ui.label("Nothing passed your filters. Try fewer seeders, a larger size or another resolution.");
+                let what = if media::is_media(res.filter.kind) { "format" } else { "resolution" };
+                ui.label(format!("Nothing passed your filters. Try fewer seeders, a larger size or another {what}."));
             }
             for r in res.passing.iter().take(200) {
                 card(ui, |ui| {
@@ -286,7 +308,7 @@ impl App {
             } else if self.cfg.sources.is_empty() {
                 ui.label(RichText::new("Ready to search the Internet Archive").heading());
                 ui.label(
-                    "It has public-domain films and recordings. To search more places, connect Prowlarr or Jackett.",
+                    "It has public-domain films, books and recordings. To search more places, connect Prowlarr or Jackett.",
                 );
                 if ui.button("Add sources").clicked() {
                     self.tab = Tab::Settings;
@@ -662,6 +684,17 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new().fill(CARD).corner_radius(8).inner_margin(Margin::symmetric(14, 10)).show(ui, add).inner
 }
 
+/// A button that adds `item` to the list or takes it out.
+fn toggle<T: PartialEq>(ui: &mut Ui, list: &mut Vec<T>, item: T, name: &str) {
+    let mut on = list.contains(&item);
+    if ui.toggle_value(&mut on, name).changed() {
+        list.retain(|x| *x != item);
+        if on {
+            list.push(item);
+        }
+    }
+}
+
 fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(ACCENT.gamma_multiply(0.75))
 }
@@ -669,7 +702,8 @@ fn primary(text: &str) -> egui::Button<'_> {
 fn size(bytes: u64) -> String {
     match bytes as f64 {
         b if b >= GB => format!("{:.1} GB", b / GB),
-        b => format!("{:.0} MB", b / 1e6),
+        b if b >= 1e7 => format!("{:.0} MB", b / 1e6),
+        b => format!("{:.1} MB", b / 1e6),
     }
 }
 
@@ -690,6 +724,9 @@ fn facts(ui: &mut Ui, r: &Release) {
         ui.label(RichText::new(bytes).color(MUTED));
         if let Some(x) = resolution(&r.title) {
             ui.label(RichText::new(if x == 2160 { "4K".into() } else { format!("{x}p") }).color(MUTED));
+        }
+        for f in media::formats(&r.title) {
+            ui.label(RichText::new(f.label()).color(MUTED));
         }
         ui.label(RichText::new(&r.source).color(MUTED));
     });

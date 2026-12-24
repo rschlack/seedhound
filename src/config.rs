@@ -1,9 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::release::Kind;
+use crate::{media::Format, release::Kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
@@ -24,6 +27,8 @@ pub struct Source {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Set once the legal notice has been accepted, so it is shown only once.
+    pub legal_accepted: bool,
     pub download_dir: PathBuf,
     /// Adapter name. `None` means use whichever VPN is connected.
     pub vpn_adapter: Option<String>,
@@ -38,13 +43,22 @@ pub struct Config {
     pub max_gb: f64,
     pub limit_size: bool,
     pub resolutions: Vec<u32>,
+    /// Chosen formats, remembered separately for each kind.
+    pub formats: Vec<(Kind, Format)>,
     pub min_seeders: u32,
+}
+
+impl Config {
+    pub fn formats_for(&self, kind: Kind) -> BTreeSet<Format> {
+        self.formats.iter().filter(|f| f.0 == kind).map(|f| f.1).collect()
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
         Self {
+            legal_accepted: false,
             download_dir: PathBuf::from(home.unwrap_or_default()).join("Downloads").join("Seedhound"),
             vpn_adapter: None,
             listen_port: 0,
@@ -55,6 +69,7 @@ impl Default for Config {
             max_gb: 10.0,
             limit_size: true,
             resolutions: vec![1080],
+            formats: vec![],
             min_seeders: 10,
         }
     }
@@ -131,6 +146,18 @@ fn jackett_from_config(json: &str) -> Option<Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_settings_from_before_formats_existed() {
+        let old = r#"{"kind":"Series","resolutions":[720],"min_seeders":3}"#;
+        let mut c: Config = serde_json::from_str(old).unwrap();
+        assert_eq!((c.kind, c.min_seeders, c.formats.len()), (Kind::Series, 3, 0));
+        assert!(!c.legal_accepted);
+        c.formats = vec![(Kind::Music, Format::Mp3)];
+        let c: Config = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(c.formats_for(Kind::Music), [Format::Mp3].into());
+        assert!(c.formats_for(Kind::Audiobook).is_empty());
+    }
 
     #[test]
     fn reads_indexer_configs() {
