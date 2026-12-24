@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, path::Path, sync::mpsc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui};
 use seedhound::{
@@ -49,6 +54,19 @@ impl Results {
     }
 }
 
+/// A search in progress. Dropping it stops the search and closes its connections.
+struct Search {
+    result: mpsc::Receiver<(Filter, Outcome)>,
+    task: tokio::task::JoinHandle<()>,
+    started: Instant,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub struct App {
     rt: tokio::runtime::Handle,
     engine: Engine,
@@ -57,7 +75,7 @@ pub struct App {
     tab: Tab,
     title: String,
     season: u32,
-    searching: Option<mpsc::Receiver<(Filter, Outcome)>>,
+    searching: Option<Search>,
     results: Option<Results>,
     remove: Option<(Row, bool)>,
     ip_check: Option<mpsc::Receiver<Result<String, String>>>,
@@ -107,18 +125,18 @@ impl App {
         };
         let (tx, rx) = mpsc::channel();
         let (cfg, filter, ctx) = (self.cfg.clone(), self.filter(), ctx.clone());
-        self.results = None;
-        self.searching = Some(rx);
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let outcome = search::search(&http, &cfg, &filter).await;
             let _ = tx.send((filter, outcome));
             ctx.request_repaint();
         });
+        // Earlier results are kept, and come back if this search is cancelled.
+        self.searching = Some(Search { result: rx, task, started: Instant::now() });
     }
 
     fn poll(&mut self) {
-        if let Some(rx) = &self.searching {
-            match rx.try_recv() {
+        if let Some(s) = &self.searching {
+            match s.result.try_recv() {
                 Ok((f, o)) => {
                     self.results = Some(Results::new(f, o));
                     self.searching = None;
@@ -206,7 +224,14 @@ impl App {
                 }
                 let ready = protected && self.searching.is_none() && !self.title.trim().is_empty();
                 go &= ready;
-                go |= ui.add_enabled(ready, primary("Search")).clicked();
+                if let Some(s) = &self.searching {
+                    // The second click of a double-click on Search lands here.
+                    if ui.button("Cancel").clicked() && s.started.elapsed() > Duration::from_millis(500) {
+                        self.searching = None;
+                    }
+                } else {
+                    go |= ui.add_enabled(ready, primary("Search")).clicked();
+                }
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {

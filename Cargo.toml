@@ -1,6 +1,6 @@
 [package]
 name = "seedhound"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.92"
 description = "Torrent search and download for Windows that only ever talks through your VPN"
