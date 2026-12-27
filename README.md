@@ -3,7 +3,7 @@
 Torrent search and download for Windows. It finds well-shared films, TV, ebooks, audiobooks and
 music that fit your limits, gets whole TV seasons, and reaches the internet only through your VPN.
 
-![Season search with demo data](assets/screenshot.png)
+![Movie search with demo data: A Trip to the Moon (1902), a public-domain film](assets/screenshot.png)
 
 ## Install
 
