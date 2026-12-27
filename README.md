@@ -96,6 +96,11 @@ continues only if you agree.
   consequence that comes from using it. See [LICENSE](LICENSE).
 - **No guarantee of anonymity.** The VPN protection lowers the risk of exposing your address, but no
   software can rule it out. Your VPN provider and your settings matter too.
+- **Third-party search.** The only search source built into Seedhound is the Internet Archive.
+  Seedhound does not include, install or operate any other torrent search engine or index. To search
+  other sites, you must obtain and configure compatible third-party software, such as Prowlarr or
+  Jackett, yourself. Seedhound does not control or endorse those services or the content they make
+  available.
 - **No control over content.** Seedhound hosts no files. Search results come from third parties,
   and their legality, safety and accuracy are not checked. Scan what you download.
 - **Not affiliated.** Seedhound is not connected to or endorsed by the Internet Archive, Prowlarr,
