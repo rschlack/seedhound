@@ -15,8 +15,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode, ListenerOptions, Session,
-    SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent,
+    Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
+    dht::DhtPersistenceConfig, storage::StorageFactoryExt,
 };
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,9 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use crate::{
     config::{self, Config},
     net::{self, Adapter, Fetched, Http},
+    programs::{SKIPPED, is_program, label},
     release::{Filter, Kind, Link, Release, SeasonPlan, Select, select_files},
+    storage::{self, Allowed, unblock},
 };
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(180);
@@ -94,6 +97,9 @@ pub struct Row {
     pub up_mibps: f64,
     pub peers: u32,
     pub eta: Option<String>,
+    /// Files Windows can run that the user has not been asked about. The download is held until
+    /// they answer.
+    pub programs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,7 +118,15 @@ pub enum Cmd {
     Discard(usize),
     Pause(usize),
     Resume(usize),
-    Remove { id: usize, delete_files: bool },
+    /// Continue a held download. Only the listed programs are agreed to.
+    Allow {
+        id: usize,
+        programs: Vec<String>,
+    },
+    Remove {
+        id: usize,
+        delete_files: bool,
+    },
     Shutdown(std::sync::mpsc::Sender<()>),
 }
 
@@ -139,6 +153,7 @@ impl Engine {
             cfg,
             running: None,
             fetching: HashMap::new(),
+            allowed: Arc::new(Mutex::new(config::load(&allowed_path()))),
             retry_at: Instant::now(),
             changed: Box::new(changed),
         };
@@ -203,6 +218,8 @@ struct Worker {
     running: Option<Running>,
     /// Jobs in progress, by release, with their tasks.
     fetching: HashMap<String, JoinHandle<Result<Vec<Job>>>>,
+    /// Programs the user agreed to download, by torrent.
+    allowed: Arc<Mutex<Allowed>>,
     retry_at: Instant,
     changed: Box<dyn Fn() + Send + Sync>,
 }
@@ -213,6 +230,27 @@ fn job_key(j: &Job) -> String {
 
 fn jobs_path() -> PathBuf {
     config::data_dir().join("pending.json")
+}
+
+fn allowed_path() -> PathBuf {
+    config::data_dir().join("allowed_programs.json")
+}
+
+/// The programs in a torrent that the user has not been asked about, including those that
+/// are not wanted: a program in a film's torrent is a reason to distrust the film.
+fn new_programs(h: &ManagedTorrent, allowed: &Allowed) -> Vec<String> {
+    let chosen = h.only_files();
+    let ok = allowed.get(&h.info_hash().as_string());
+    h.with_metadata(|m| {
+        let names = m.file_infos.iter().map(|f| f.relative_filename.to_string_lossy().replace('\\', "/"));
+        names
+            .enumerate()
+            .filter(|(_, n)| is_program(n))
+            .map(|(i, n)| label(&n, chosen.as_ref().is_none_or(|c| c.contains(&i))))
+            .filter(|n| !ok.is_some_and(|ok| ok.contains(n)))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 impl Worker {
@@ -327,6 +365,7 @@ impl Worker {
                     }),
                     ..Default::default()
                 }),
+                default_storage_factory: Some(storage::Factory(self.allowed.clone()).boxed()),
                 fastresume: true,
                 persistence: Some(SessionPersistenceConfig::Json { folder: Some(data.join("session")) }),
                 ..Default::default()
@@ -389,8 +428,50 @@ impl Worker {
         let find = |id: usize| session.get(TorrentIdOrHash::Id(id)).context("That download no longer exists.");
         match cmd {
             Cmd::Pause(id) => session.pause(&find(id)?).await,
-            Cmd::Resume(id) => session.unpause(&find(id)?).await,
-            Cmd::Remove { id, delete_files } => session.delete(TorrentIdOrHash::Id(id), delete_files).await,
+            Cmd::Resume(id) => {
+                let h = find(id)?;
+                if !h.stats().finished && !new_programs(&h, &lock(&self.allowed)).is_empty() {
+                    bail!("This download contains programs. Choose whether to continue first.");
+                }
+                session.unpause(&h).await
+            }
+            Cmd::Allow { id, programs } => {
+                let h = find(id)?;
+                let (saved, ready) = {
+                    let mut allowed = lock(&self.allowed);
+                    allowed.entry(h.info_hash().as_string()).or_default().extend(programs.iter().cloned());
+                    (config::save(&allowed_path(), &*allowed), new_programs(&h, &allowed).is_empty())
+                };
+                for p in programs.iter().filter(|p| !p.ends_with(SKIPPED)) {
+                    unblock(&h.output_folder().join(p)).with_context(|| format!("could not rename {p}.blocked"))?;
+                }
+                if h.is_paused() && ready {
+                    session.unpause(&h).await?;
+                }
+                saved
+            }
+            Cmd::Remove { id, delete_files } => {
+                let h = find(id)?;
+                // Ask again if the same torrent is added later.
+                {
+                    let mut allowed = lock(&self.allowed);
+                    if allowed.remove(&h.info_hash().as_string()).is_some()
+                        && let Err(e) = config::save(&allowed_path(), &*allowed)
+                    {
+                        // Not a reason to keep the download: a full disk is why some are removed.
+                        tracing::warn!("{e:#}");
+                    }
+                }
+                let programs = new_programs(&h, &Allowed::new());
+                let programs = programs.iter().map(|p| h.output_folder().join(p.trim_end_matches(SKIPPED)));
+                session.delete(TorrentIdOrHash::Id(id), delete_files).await?;
+                // The engine only logs files it could not delete. A program left behind matters.
+                let left: Vec<_> = programs.filter(|p| p.exists()).collect();
+                if delete_files && let Some(p) = left.first() {
+                    bail!("Could not delete {}. Delete it yourself and do not open it.", p.display());
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -404,8 +485,8 @@ impl Worker {
             let key = job_key(&job);
             match self.fetching.get(&key) {
                 None if job.error.is_none() && self.fetching.len() < 6 => {
-                    let (s, h) = (running.session.clone(), running.http.clone());
-                    self.fetching.insert(key, tokio::spawn(async move { fetch(&s, &h, &job).await }));
+                    let (s, h, a) = (running.session.clone(), running.http.clone(), self.allowed.clone());
+                    self.fetching.insert(key, tokio::spawn(async move { fetch(&s, &h, &job, &a).await }));
                 }
                 Some(t) if t.is_finished() => {
                     let result = match self.fetching.remove(&key) {
@@ -437,6 +518,19 @@ impl Worker {
         let mut rows = Vec::new();
         for (id, h) in handles {
             let s = h.stats();
+            // While files are being checked it is not known whether the download is complete.
+            let programs = match s.state {
+                TorrentStatsState::Initializing { .. } => vec![],
+                _ if s.finished => vec![],
+                _ => new_programs(&h, &lock(&self.allowed)),
+            };
+            // New downloads with programs are added paused. This catches older ones.
+            if !programs.is_empty()
+                && !h.is_paused()
+                && let Err(e) = r.session.pause(&h).await
+            {
+                tracing::warn!("could not hold a download with programs: {e:#}");
+            }
             let paused = h.is_paused();
             // Everyone who downloads should give something back, but not forever.
             if s.finished
@@ -454,6 +548,7 @@ impl Worker {
                 folder: h.output_folder().to_owned(),
                 state: match (&s.state, s.finished) {
                     (TorrentStatsState::Error, _) => "Error",
+                    _ if !programs.is_empty() => "Waiting for your answer",
                     (TorrentStatsState::Initializing { .. }, _) => "Checking files",
                     (TorrentStatsState::Live, true) => "Seeding",
                     (TorrentStatsState::Live, false) => "Downloading",
@@ -470,6 +565,7 @@ impl Worker {
                 up_mibps: live.map_or(0.0, |l| l.upload_speed.mbps),
                 peers: live.map_or(0, |l| l.snapshot.peer_stats.live),
                 eta: live.and_then(|l| l.time_remaining.as_ref()).map(|t| t.to_string()),
+                programs,
             });
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.id));
@@ -479,7 +575,7 @@ impl Worker {
 
 /// Gets the file list, checks it against what was asked for, then starts the download.
 /// Returns extra jobs for episodes the torrent turned out not to contain.
-async fn fetch(session: &Arc<Session>, http: &Http, job: &Job) -> Result<Vec<Job>> {
+async fn fetch(session: &Arc<Session>, http: &Http, job: &Job, allowed: &Mutex<Allowed>) -> Result<Vec<Job>> {
     let add = match &job.release.link {
         Link::Magnet(m) => AddTorrent::from_url(m.clone()),
         Link::Torrent { url, local } => match http.get(url, HeaderMap::new(), *local).await? {
@@ -513,6 +609,8 @@ async fn fetch(session: &Arc<Session>, http: &Http, job: &Job) -> Result<Vec<Job
 
     let wanted: HashSet<usize> = picked.files.iter().copied().collect();
     let opts = AddTorrentOptions {
+        // Nothing is downloaded until the user has been asked about programs.
+        paused: files.iter().any(|f| is_program(&f.0)),
         only_files: Some(picked.files),
         overwrite: true, // needed to continue files that are already partly there
         initial_peers: Some(list.seen_peers),
@@ -524,7 +622,21 @@ async fn fetch(session: &Arc<Session>, http: &Http, job: &Job) -> Result<Vec<Job
     {
         // Another season from a pack that is already here.
         let all: HashSet<usize> = have.into_iter().chain(wanted).collect();
-        session.update_only_files(h, &all).await?;
+        let asks = {
+            let allowed = lock(allowed);
+            let ok = allowed.get(&h.info_hash().as_string());
+            files
+                .iter()
+                .enumerate()
+                .any(|(i, f)| is_program(&f.0) && !ok.is_some_and(|ok| ok.contains(&label(&f.0, all.contains(&i)))))
+        };
+        let held = asks && !h.is_paused() && session.pause(h).await.is_ok();
+        if let Err(e) = session.update_only_files(h, &all).await {
+            if held {
+                session.unpause(h).await?;
+            }
+            return Err(e);
+        }
     }
 
     let mut left = job.max_bytes.map(|m| m - picked.bytes);

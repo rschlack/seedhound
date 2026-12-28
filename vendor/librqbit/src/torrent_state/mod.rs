@@ -198,6 +198,11 @@ pub struct ManagedTorrentShared {
 }
 
 impl ManagedTorrentShared {
+    /// Seedhound: storage outside this crate needs to know where the files go.
+    pub fn output_folder(&self) -> &Path {
+        &self.options.output_folder
+    }
+
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }

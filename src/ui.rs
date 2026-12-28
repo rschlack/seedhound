@@ -9,7 +9,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Ri
 use seedhound::{
     config::{self, Config, Source, SourceKind},
     engine::{Cmd, Engine, Job, Row, View, VpnState},
-    media,
+    media, programs,
     release::{Filter, GB, Kind, Reject, Release, SeasonPlan, resolution},
     search::{self, Outcome},
 };
@@ -78,6 +78,8 @@ pub struct App {
     searching: Option<Search>,
     results: Option<Results>,
     remove: Option<(Row, bool)>,
+    /// The download being asked about, its programs, and when the buttons start working.
+    ask: Option<(usize, Vec<String>, Instant)>,
     ip_check: Option<mpsc::Receiver<Result<String, String>>>,
     ip_result: Option<Result<String, String>>,
     show_all_adapters: bool,
@@ -86,6 +88,8 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle) -> Self {
         style(&cc.egui_ctx);
+        #[cfg(windows)]
+        dark_title_bar(cc);
         let cfg: Config = config::load(&config::data_dir().join("config.json"));
         let ctx = cc.egui_ctx.clone();
         let engine = Engine::start(&rt, cfg.clone(), move || ctx.request_repaint());
@@ -100,6 +104,7 @@ impl App {
             searching: None,
             results: None,
             remove: None,
+            ask: None,
             ip_check: None,
             ip_result: None,
             show_all_adapters: false,
@@ -395,7 +400,9 @@ impl App {
                 if ui.button("Open folder").clicked() {
                     open_folder(&r.folder);
                 }
-                if r.paused {
+                if !r.programs.is_empty() {
+                    // The question on screen decides what happens next.
+                } else if r.paused {
                     if ui.button(if r.finished { "Seed" } else { "Resume" }).clicked() {
                         self.engine.send(Cmd::Resume(r.id));
                     }
@@ -414,6 +421,7 @@ impl App {
             let color = match r.state {
                 "Error" => BAD,
                 "Done" | "Seeding" => GOOD,
+                _ if !r.programs.is_empty() => WARN,
                 _ => MUTED,
             };
             ui.label(RichText::new(r.state).color(color));
@@ -431,6 +439,69 @@ impl App {
                 ui.label(RichText::new(e).color(BAD));
             }
         });
+    }
+
+    /// Asks about the first held download. Returns true while a question is open. It can only
+    /// be closed by answering it.
+    fn program_dialog(&mut self, ctx: &egui::Context, view: &View) -> bool {
+        let Some(row) = view.rows.iter().find(|r| !r.programs.is_empty()) else {
+            self.ask = None;
+            return false;
+        };
+        let now = Instant::now();
+        let ready_at = match &self.ask {
+            Some((id, programs, at)) if *id == row.id && *programs == row.programs => *at,
+            _ => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+                // The question may open under a click meant for something else.
+                let at = now + Duration::from_millis(700);
+                self.ask = Some((row.id, row.programs.clone(), at));
+                at
+            }
+        };
+        let (mut yes, mut no) = (false, false);
+        egui::Modal::new(egui::Id::unique("programs")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(RichText::new("This torrent contains executable files").color(WARN));
+            ui.add(egui::Label::new(RichText::new(&row.name).strong()).truncate());
+            ui.add_space(6.0);
+            ui.label(
+                "Windows can run these files, and they could harm your PC. In a film, book or music torrent they \
+                 often mean that it is fake. The download is paused.",
+            );
+            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                for p in &row.programs {
+                    ui.label(RichText::new(programs::shown(p)).monospace());
+                }
+            });
+            if row.programs.iter().any(|p| p.ends_with(programs::SKIPPED)) {
+                ui.label(RichText::new("If you continue, skipped files are left out.").color(MUTED));
+            }
+            ui.add_space(6.0);
+            ui.label("Do you want to continue? If you choose No, the torrent and all its files are deleted.");
+            ui.add_space(10.0);
+            ui.add_enabled_ui(now >= ready_at, |ui| {
+                ui.horizontal(|ui| {
+                    no = ui.add(primary("No, delete it")).clicked();
+                    yes = ui.button("Yes, continue").clicked();
+                });
+            });
+        });
+        if now < ready_at {
+            ctx.request_repaint_after(ready_at - now);
+        }
+        if yes {
+            self.engine.send(Cmd::Allow { id: row.id, programs: row.programs.clone() });
+        } else if no {
+            self.engine.send(Cmd::Remove { id: row.id, delete_files: true });
+        }
+        if yes || no {
+            // Off until the engine has acted. If that fails, the question can be answered again.
+            self.ask = Some((row.id, row.programs.clone(), now + Duration::from_secs(5)));
+        }
+        true
     }
 
     fn remove_dialog(&mut self, ctx: &egui::Context) {
@@ -665,7 +736,9 @@ impl eframe::App for App {
             }
         });
         let ctx = ui.ctx().clone();
-        self.remove_dialog(&ctx);
+        if !self.program_dialog(&ctx, &view) {
+            self.remove_dialog(&ctx);
+        }
         // Not while dragging a number or typing: changing the folder restarts the session.
         if !ctx.input(|i| i.pointer.any_down()) && ctx.memory(|m| m.focused()).is_none() {
             self.save_config();
@@ -680,6 +753,31 @@ impl eframe::App for App {
 }
 
 // ---- Pieces ----
+
+/// Makes the title bar match the window. The window library asks for dark colours in a way
+/// that can leave white buttons on a white bar when Windows itself is in light mode.
+#[cfg(windows)]
+fn dark_title_bar(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+    let Ok(RawWindowHandle::Win32(window)) = cc.window_handle().map(|h| h.as_raw()) else { return };
+    let color = |c: Color32| u32::from_le_bytes([c.r(), c.g(), c.b(), 0]);
+    // Windows 10 knows only the first of these and ignores the others.
+    for (attribute, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+        (DWMWA_CAPTION_COLOR, color(CARD)),
+        (DWMWA_TEXT_COLOR, color(Color32::from_rgb(228, 232, 236))),
+    ] {
+        // SAFETY: the window is alive, and every value is the four bytes Windows expects.
+        let r =
+            unsafe { DwmSetWindowAttribute(window.hwnd.get() as _, attribute as u32, (&raw const value).cast(), 4) };
+        if r < 0 {
+            tracing::debug!("title bar attribute {attribute} is not supported: {r:#x}");
+        }
+    }
+}
 
 fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);

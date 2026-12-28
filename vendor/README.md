@@ -10,7 +10,7 @@ keep traffic inside a VPN, so these changes were made:
 | Crate | Version | Change |
 | --- | --- | --- |
 | `librqbit-dualstack-sockets` | 0.7.0 | `BindDevice` works on Windows: sockets are bound to the adapter's IPv4 address and set `IP_UNICAST_IF`. Wildcard binds are replaced with that address. IPv6 is refused. New `dns` module looks up names through the adapter. |
-| `librqbit` | 9.1.0 | HTTP trackers use the adapter on Windows (upstream left them unbound), ignore system proxies, and use the `dns` module. TLS uses Windows' own implementation. `webui` and `examples` removed. |
+| `librqbit` | 9.1.0 | HTTP trackers use the adapter on Windows (upstream left them unbound), ignore system proxies, and use the `dns` module. TLS uses Windows' own implementation. `webui` and `examples` removed. `ManagedTorrentShared::output_folder` is public, for `src/storage.rs`. |
 | `librqbit-dht` | 9.1.0 | Bootstrap names are looked up with the `dns` module. |
 | `librqbit-tracker-comms` | 9.1.0 | UDP tracker names are looked up with the `dns` module. |
 

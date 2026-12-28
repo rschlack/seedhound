@@ -25,6 +25,13 @@ season from single episodes and keeps the total under your limit. It compares th
 the list of aired episodes and tells you what is missing. For films and TV it downloads only
 video and subtitle files, so a program disguised as a film is never saved as one.
 
+If a torrent contains files that Windows can run, such as `.exe`, `.msi`, `.bat` or `.lnk`,
+Seedhound pauses it before it starts, lists those files and asks whether to continue. This
+includes films, TV, books and music, where such files are never wanted and are left out. If you
+answer no, the torrent and its files are deleted. Until you agree to a program, anything stored
+for it has a name ending in `.blocked`, which Windows does not run. The check goes by file name.
+It does not look inside archives such as `.zip` or `.iso`, and it is not a virus scanner.
+
 For books and music, type the title, the author or artist, or both. **Download best match** appears
 when a result is exactly that title. Seedhound downloads only book files, or audio files with their
 covers, and takes one copy when a track comes in several formats. If you choose formats, results

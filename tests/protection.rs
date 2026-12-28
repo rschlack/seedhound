@@ -3,26 +3,22 @@
 //! the internet, so anything that reaches the internet while bound to it is a leak.
 #![cfg(windows)]
 
+mod common;
+
 use std::{
     collections::BTreeSet,
-    io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener},
-    time::{Duration, Instant},
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
 };
 
-use librqbit::{AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerOptions, Session, SessionOptions};
+use common::{loopback, swarm, wait};
 use librqbit_dualstack_sockets::{BindDevice, BindOpts, ConnectOpts, UdpSocket, dns, tcp_connect};
 use seedhound::{
     config::Config,
-    engine::{Cmd, Engine, Job, View, VpnState},
+    engine::{Cmd, Engine, Job, VpnState},
     net,
     release::{Link, Release, Select},
 };
-
-fn loopback() -> net::Adapter {
-    let all = net::adapters().unwrap();
-    all.into_iter().find(|a| a.ipv4 == Some(Ipv4Addr::LOCALHOST)).expect("loopback adapter")
-}
 
 /// The policy is process-wide, so tests that set it take turns.
 static DNS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -73,40 +69,6 @@ async fn http_is_pinned_to_the_adapter() {
     assert!(!matches!(r, Ok(Ok(_))), "HTTP left through another adapter");
 }
 
-/// Answers every request with the torrent file or, for /announce, the seeder's address.
-fn serve(torrent: Vec<u8>, listener: TcpListener, peer: SocketAddr) {
-    for conn in listener.incoming() {
-        let Ok(mut c) = conn else { continue };
-        let mut buf = [0u8; 4096];
-        let n = c.read(&mut buf).unwrap_or(0);
-        let body = if buf[..n].starts_with(b"GET /announce") {
-            let SocketAddr::V4(p) = peer else { unreachable!() };
-            let mut b = b"d8:intervali5e5:peers6:".to_vec();
-            b.extend(p.ip().octets());
-            b.extend(p.port().to_be_bytes());
-            b.push(b'e');
-            b
-        } else {
-            torrent.clone()
-        };
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-        let _ = c.write_all(head.as_bytes());
-        let _ = c.write_all(&body);
-    }
-}
-
-async fn wait(engine: &Engine, what: &str, ok: impl Fn(&View) -> bool) -> View {
-    let start = Instant::now();
-    loop {
-        let v = engine.view();
-        if ok(&v) {
-            return v;
-        }
-        assert!(start.elapsed() < Duration::from_secs(25), "timed out waiting for: {what}\n{v:#?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_a_season_and_obeys_the_kill_switch() {
     let _g = DNS_LOCK.lock().await;
@@ -120,41 +82,7 @@ async fn downloads_a_season_and_obeys_the_kill_switch() {
         std::fs::write(src.join(name), content(n as u32)).unwrap();
     }
 
-    let web = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = web.local_addr().unwrap();
-    let opts = CreateTorrentOptions {
-        name: Some("Show Pack"),
-        piece_length: Some(65_536),
-        trackers: vec![format!("http://{addr}/announce")],
-    };
-    let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
-    let torrent = librqbit::create_torrent(&src, opts, &spawner).await.unwrap().as_bytes().unwrap();
-    let seeder = Session::new_with_opts(
-        root.join("src"),
-        SessionOptions {
-            dht: None,
-            disable_trackers: true,
-            disable_local_service_discovery: true,
-            ipv4_only: true,
-            listen: Some(ListenerOptions {
-                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
-                ipv4_only: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let seed = AddTorrentOptions {
-        output_folder: Some(src.to_string_lossy().into_owned()),
-        overwrite: true,
-        ..Default::default()
-    };
-    let h = seeder.add_torrent(AddTorrent::from_bytes(torrent.clone()), Some(seed)).await.unwrap();
-    h.into_handle().unwrap().wait_until_completed().await.unwrap();
-    let peer = seeder.listen_addr().unwrap();
-    std::thread::spawn(move || serve(torrent.to_vec(), web, peer));
+    let (addr, seeder) = swarm(&src, "Show Pack").await;
 
     let mut cfg = Config {
         download_dir: out.clone(),
@@ -189,12 +117,17 @@ async fn downloads_a_season_and_obeys_the_kill_switch() {
     // VPN comes up: only season 2 is downloaded, and never the program.
     cfg.vpn_adapter = Some(loopback().name);
     engine.send(Cmd::Configure(Box::new(cfg.clone())));
+    let v = wait(&engine, "the question about the program", |v| {
+        v.rows.first().is_some_and(|r| r.programs == ["player.exe (skipped)"] && r.paused)
+    })
+    .await;
+    engine.send(Cmd::Allow { id: v.rows[0].id, programs: v.rows[0].programs.clone() });
     let v = wait(&engine, "download to finish", |v| v.rows.first().is_some_and(|r| r.finished)).await;
     assert_eq!(v.vpn, VpnState::Protected { adapter: loopback().name, ip: Ipv4Addr::LOCALHOST });
     let dir = &v.rows[0].folder;
     assert_eq!(std::fs::read(dir.join("Show.S02E01.mkv")).unwrap(), content(1));
     assert_eq!(std::fs::read(dir.join("Show.S02E02.mkv")).unwrap(), content(2));
-    assert!(!dir.join("player.exe").exists() || std::fs::read(dir.join("player.exe")).unwrap() != content(3));
+    assert!(!dir.join("player.exe").exists());
 
     // The size in the listing was unknown; the real size is what counts.
     engine.send(Cmd::Add(vec![too_big]));
